@@ -140,12 +140,15 @@ import os
 import select
 import threading
 import time
+import asyncio
+from concurrent.futures import CancelledError
 
 import psycopg2
 from psycopg2.extensions import ISOLATION_LEVEL_AUTOCOMMIT
 import requests
 
 import odoo
+from odoo import api, SUPERUSER_ID
 from odoo.tools import config
 from . import queue_job_config
 from .channels import ChannelManager, PENDING, ENQUEUED, NOT_DONE
@@ -154,7 +157,6 @@ SELECT_TIMEOUT = 60
 ERROR_RECOVERY_DELAY = 5
 
 _logger = logging.getLogger(__name__)
-
 
 session = requests.Session()
 
@@ -196,6 +198,41 @@ def _connection_info_for(db_name):
             connection_info[p] = cfg
 
     return connection_info
+
+
+async def _async_async_get(db_name, job_uuid):
+    def set_job_pending():
+        connection_info = _connection_info_for(db_name)
+        conn = psycopg2.connect(**connection_info)
+        conn.set_isolation_level(ISOLATION_LEVEL_AUTOCOMMIT)
+        with closing(conn.cursor()) as cr:
+            cr.execute(
+                "UPDATE queue_job SET state=%s, "
+                "date_enqueued=NULL, date_started=NULL "
+                "WHERE uuid=%s and state=%s", (PENDING, job_uuid, ENQUEUED)
+            )
+
+    db = odoo.sql_db.db_connect(db_name)
+    try:
+        with api.Environment.manage():
+            api.Environment(db.cursor(), SUPERUSER_ID, {})['run.job.rpc'].runjob(job_uuid)
+    except CancelledError:
+        pass
+    finally:
+        await asyncio.sleep(1)
+        set_job_pending()
+
+
+def _async_async_tread(db_name, job_uuid):
+    def _async_async_run():
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        loop.run_until_complete(_async_async_run(db_name, job_uuid))
+        loop.close()
+
+    thread = threading.Thread(target=_async_async_run)
+    thread.daemon = True
+    thread.start()
 
 
 session = requests.Session()
@@ -249,6 +286,7 @@ def _async_http_get(scheme, host, port, user, password, db_name, job_uuid):
             _logger.exception("exception in GET %s", url)
             session.cookies.clear()
             set_job_pending()
+
     thread = threading.Thread(target=urlopen)
     thread.daemon = True
     thread.start()
@@ -323,7 +361,7 @@ class Database(object):
         query = ("SELECT channel, uuid, id as seq, date_created, "
                  "priority, EXTRACT(EPOCH FROM eta), state "
                  "FROM queue_job WHERE %s" %
-                 (where, ))
+                 (where,))
         with closing(self.conn.cursor()) as cr:
             cr.execute(query, args)
             return list(cr.fetchall())
@@ -426,13 +464,16 @@ class QueueJobRunner(object):
             _logger.info("asking Odoo to run job %s on db %s",
                          job.uuid, job.db_name)
             self.db_by_name[job.db_name].set_job_enqueued(job.uuid)
-            _async_http_get(self.scheme,
-                            self.host,
-                            self.port,
-                            self.user,
-                            self.password,
-                            job.db_name,
-                            job.uuid)
+            if config.get('http_enable'):
+                _async_http_get(self.scheme,
+                                self.host,
+                                self.port,
+                                self.user,
+                                self.password,
+                                job.db_name,
+                                job.uuid)
+            else:
+                _async_async_get(job.db_name, job.uuid)
 
     def process_notifications(self):
         for db in self.db_by_name.values():

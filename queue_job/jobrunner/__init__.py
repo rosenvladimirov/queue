@@ -57,8 +57,8 @@ def _start_runner_thread(server_type):
     global runner_thread
     if not config['stop_after_init']:
         if _is_runner_enabled():
-            _logger.info("starting jobrunner thread (in %s)",
-                         server_type)
+            _logger.info("starting jobrunner thread (in %s with http_enable: %s)",
+                         server_type, config.get('http_enable'))
             runner_thread = QueueJobRunnerThread()
             runner_thread.start()
         else:

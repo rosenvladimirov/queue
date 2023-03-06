@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="ir_cron_view_form" model="ir.ui.view">
+        <field name="name">ir.cron.view.form</field>
+        <field name="model">ir.cron</field>
+        <field name="mode">primary</field>
+        <field name="inherit_id" ref="base.ir_cron_view_form"/>
+        <field name="arch" type="xml">
+            <xpath expr="//field[@name='doall']" position="after">
+                <field name="node_allow"/>
+                <field name="node_not_allow"/>
+            </xpath>
+        </field>
+    </record>
+</odoo>

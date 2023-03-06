@@ -1,0 +1,124 @@
+# Copyright 2023 Rosen Vladimirov
+# Copyright 2016 Camptocamp
+# License LGPL-3.0 or later (http://www.gnu.org/licenses/lgpl.html)
+import logging
+import traceback
+from io import StringIO
+from psycopg2 import OperationalError
+
+import odoo
+
+from odoo import models, api, tools
+from ..job import Job, ENQUEUED
+from ..exception import (NoSuchJobError,
+                         NotReadableJobError,
+                         RetryableJobError,
+                         FailedJobError,
+                         NothingToDoJob)
+from odoo.service.model import PG_CONCURRENCY_ERRORS_TO_RETRY
+
+_logger = logging.getLogger(__name__)
+PG_RETRY = 5  # seconds
+
+
+class RunJobRpc(models.AbstractModel):
+    _name = 'run.job.rpc'
+    _description = 'Running jobs by rpc'
+
+    def _load_job(self, env, job_uuid):
+        """Reload a job from the backend"""
+        try:
+            job = Job.load(env, job_uuid)
+        except NoSuchJobError:
+            # just skip it
+            job = None
+        except NotReadableJobError:
+            _logger.exception('Could not read job: %s', job_uuid)
+            raise
+        return job
+
+    def _try_perform_job(self, job):
+        """Try to perform the job."""
+
+        # if the job has been manually set to DONE or PENDING,
+        # or if something tries to run a job that is not enqueued
+        # before its execution, stop
+        if job.state != ENQUEUED:
+            _logger.warning('job %s is in state %s '
+                            'instead of enqueued in /runjob',
+                            job.uuid, job.state)
+            return
+
+        # TODO: set_started should be done atomically with
+        #       update queue_job set=state=started
+        #       where state=enqueid and id=
+        job.set_started()
+        job.store()
+        self.env.cr.commit()
+
+        _logger.debug('%s started', job)
+        job.perform()
+        job.set_done()
+        job.store()
+        self.env.cr.commit()
+        _logger.debug('%s done', job)
+
+    @api.model
+    def runjob(self, job_uuid):
+        # env = http.request.env(user=odoo.SUPERUSER_ID)
+
+        def retry_postpone(job, message, seconds=None):
+            job.env.clear()
+            with odoo.api.Environment.manage():
+                with odoo.registry(job.env.cr.dbname).cursor() as new_cr:
+                    job.env = job.env(cr=new_cr)
+                    job.postpone(result=message, seconds=seconds)
+                    job.set_pending(reset_retry=False)
+                    job.store()
+                    new_cr.commit()
+
+        job = self._load_job(self.env, job_uuid)
+        if job is None:
+            return ""
+        self.env.cr.commit()
+
+        try:
+            try:
+                self._try_perform_job(job)
+            except OperationalError as err:
+                # Automatically retry the typical transaction serialization
+                # errors
+                if err.pgcode not in PG_CONCURRENCY_ERRORS_TO_RETRY:
+                    raise
+
+                retry_postpone(job, tools.ustr(err.pgerror, errors='replace'), seconds=PG_RETRY)
+                _logger.debug('%s OperationalError, postponed', job)
+
+        except NothingToDoJob as err:
+            if str(err):
+                msg = str(err)
+            else:
+                msg = _('Job interrupted and set to Done: nothing to do.')
+            job.set_done(msg)
+            job.store()
+            self.env.cr.commit()
+
+        except RetryableJobError as err:
+            # delay the job later, requeue
+            retry_postpone(job, str(err), seconds=err.seconds)
+            _logger.debug('%s postponed', job)
+
+        except (FailedJobError, Exception):
+            buff = StringIO()
+            traceback.print_exc(file=buff)
+            _logger.error(buff.getvalue())
+            job.env.clear()
+            with odoo.api.Environment.manage():
+                with odoo.registry(job.env.cr.dbname).cursor() as new_cr:
+                    job.env = job.env(cr=new_cr)
+                    job.set_failed(exc_info=buff.getvalue())
+                    job.store()
+                    new_cr.commit()
+            raise
+
+        return ""
