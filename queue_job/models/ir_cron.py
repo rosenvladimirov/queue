@@ -23,7 +23,6 @@ class ir_cron(models.Model):
     node_allow = fields.Char('Allow nodes')
     node_not_allow = fields.Char('Does not allow nodes')
 
-
     @classmethod
     def _process_job(cls, job_cr, job, cron_cr):
         conf = config.get('node')
@@ -32,15 +31,15 @@ class ir_cron(models.Model):
             # _logger.info("Processing %s\n%s", conf, job)
 
             if job.get('node_not_allow'):
-                _logger.info("Disallow %s->%s", conf, ['ALL'] + job['node_not_allow'].upper().split(','))
-                if 'ALL' in job['node_not_allow'].upper().split(',') \
-                        or conf in job['node_not_allow'].upper().split(','):
+                node_not_allow = ['ALL'] + job['node_not_allow'].upper().split(',')
+                _logger.info("Disallow %s->%s", conf, ['ALL'] + node_not_allow)
+                if 'ALL' in node_not_allow or conf in node_not_allow:
                     return
 
             if job.get('node_allow'):
-                _logger.info("Allow %s->%s", conf, job['node_allow'].upper().split(','))
-                if 'ALL' in job['node_allow'].upper().split(',') \
-                        or conf in job['node_allow'].upper().split(','):
+                node_allow = ['ALL'] + job['node_allow'].upper().split(',')
+                _logger.info("Allow %s in %s (%s)", conf, node_allow, conf in node_allow)
+                if 'ALL' in node_allow or conf in node_allow:
                     return super()._process_job(job_cr, job, cron_cr)
         else:
             super()._process_job(job_cr, job, cron_cr)
